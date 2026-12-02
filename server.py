@@ -23,6 +23,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import time as time_module
 import uuid
 import zipfile
 from contextlib import asynccontextmanager, contextmanager
@@ -42,7 +43,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.wsgi import WSGIMiddleware
 from fastapi.routing import APIRoute
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -66,6 +67,15 @@ ATTACHMENT_INDEX_FILE = DATA_DIR / "attachments.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 JOURNAL_FILE = DATA_DIR / "journal.sqlite3"
 EXPORTS_DIR = DATA_DIR / "exports"
+WEB_DIR = APP_DIR / "web"
+WEB_SESSIONS_FILE = DATA_DIR / "web_sessions.sqlite3"
+# The leading underscore keeps the web UI clear of CalDAV paths: user names
+# must start with a letter or digit (SEGMENT_RE).
+WEB_PREFIX = "/_web"
+WEB_SESSION_COOKIE = "pocket_caldav_session"
+WEB_SESSION_MAX_AGE = timedelta(days=400)
+WEB_CSRF_HEADER = "x-pocket-web"
+CALENDAR_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$")
 SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,199}$")
 CONTENT_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+-]{0,99}/[A-Za-z0-9][A-Za-z0-9.+-]{0,99}$")
 BCRYPT_HASH_RE = re.compile(r"^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$")
@@ -698,11 +708,23 @@ def load_or_create_users() -> dict[str, str]:
         users = json.loads(USERS_JSON_FILE.read_text(encoding="utf-8"))
 
     env_users = parse_users_from_env(os.environ.get("CALDAV_USERS"))
-    if env_users:
-        users.update(env_users)
+    for username, secret in env_users.items():
+        # Keep the stored hash when the plaintext password still matches it, so a
+        # restart does not change the hash (which would end web sessions).
+        stored = users.get(username)
+        if stored and not is_bcrypt_hash(secret) and password_matches(secret, stored):
+            continue
+        users[username] = secret
 
     write_users(users)
     return users
+
+
+def password_matches(password: str, stored_hash: str) -> bool:
+    try:
+        return bcrypt.checkpw(password.encode("utf-8"), stored_hash.encode("ascii"))
+    except (ValueError, TypeError):
+        return False
 
 
 def write_users(users: dict[str, str]) -> None:
@@ -4290,7 +4312,383 @@ def route_tag(path: str) -> str:
     return "system"
 
 
-def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+# --- Web calendar (browser UI) ------------------------------------------------
+#
+# A CalDAV user signs in once with their CalDAV password and gets a session
+# cookie. The session stays valid until the user signs out, or until Pocket
+# CalDAV no longer accepts that login: the user is deleted or their password
+# changes (the session remembers a fingerprint of the password hash). Browsers
+# cap cookie lifetime at 400 days; every visit renews it.
+
+
+def web_ui_enabled() -> bool:
+    return os.environ.get("WEB_UI", "true").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def read_password_hashes() -> dict[str, str]:
+    """Current users from disk (no rewrite), so CLI changes apply immediately."""
+    try:
+        users = json.loads(USERS_JSON_FILE.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+    return {str(k): str(v) for k, v in users.items()} if isinstance(users, dict) else {}
+
+
+def password_fingerprint(stored_hash: str) -> str:
+    return hashlib.sha256(stored_hash.encode("utf-8")).hexdigest()
+
+
+class WebSessions:
+    SCHEMA = """
+    CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        password_fingerprint TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS sessions_by_user ON sessions(username);
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    @contextmanager
+    def connect(self) -> Iterable[sqlite3.Connection]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=30)
+        try:
+            conn.executescript(self.SCHEMA)
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    @staticmethod
+    def token_hash(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def create(self, username: str, stored_hash: str) -> str:
+        token = secrets.token_urlsafe(32)
+        now = utc_now_iso()
+        stale = (datetime.now(timezone.utc) - WEB_SESSION_MAX_AGE).isoformat()
+        with self.connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE last_seen_at < ?", (stale,))
+            conn.execute(
+                "INSERT INTO sessions VALUES (?, ?, ?, ?, ?)",
+                (self.token_hash(token), username, password_fingerprint(stored_hash), now, now),
+            )
+        return token
+
+    def resolve(self, token: str | None, *, touch: bool = False) -> str | None:
+        """Username for a live session, or None. Sessions Pocket CalDAV no longer honours are removed."""
+        if not token or len(token) > 200:
+            return None
+        key = self.token_hash(token)
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT username, password_fingerprint, last_seen_at FROM sessions WHERE token_hash = ?", (key,)
+            ).fetchone()
+            if row is None:
+                return None
+            username, fingerprint, last_seen = row
+            stored = read_password_hashes().get(username)
+            expired = datetime.fromisoformat(last_seen) < datetime.now(timezone.utc) - WEB_SESSION_MAX_AGE
+            if stored is None or expired or not secrets.compare_digest(fingerprint, password_fingerprint(stored)):
+                conn.execute("DELETE FROM sessions WHERE token_hash = ?", (key,))
+                return None
+            if touch:
+                conn.execute("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?", (utc_now_iso(), key))
+            return username
+
+    def delete(self, token: str | None) -> None:
+        if token:
+            with self.connect() as conn:
+                conn.execute("DELETE FROM sessions WHERE token_hash = ?", (self.token_hash(token),))
+
+
+class LoginThrottle:
+    """Slows down password guessing per user name: after a few failures each
+    further attempt has to wait, doubling up to 15 minutes."""
+
+    FREE_ATTEMPTS = 5
+    MAX_DELAY = 900.0
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.failures: dict[str, tuple[int, float]] = {}
+
+    def retry_after(self, username: str) -> int:
+        with self.lock:
+            count, last = self.failures.get(username, (0, 0.0))
+        if count < self.FREE_ATTEMPTS:
+            return 0
+        delay = min(self.MAX_DELAY, 2.0 ** (count - self.FREE_ATTEMPTS + 1))
+        remaining = last + delay - time_module.monotonic()
+        return max(0, int(remaining + 0.999))
+
+    def failed(self, username: str) -> None:
+        with self.lock:
+            count, _ = self.failures.get(username, (0, 0.0))
+            self.failures[username] = (count + 1, time_module.monotonic())
+            if len(self.failures) > 10000:
+                self.failures.clear()
+
+    def succeeded(self, username: str) -> None:
+        with self.lock:
+            self.failures.pop(username, None)
+
+
+web_sessions = WebSessions(WEB_SESSIONS_FILE)
+login_throttle = LoginThrottle()
+# Used to spend the same time on unknown user names as on wrong passwords.
+DUMMY_PASSWORD_HASH = bcrypt.hashpw(b"pocket-caldav-dummy", bcrypt.gensalt(rounds=12)).decode("ascii")
+
+
+def web_session_user(request: Request) -> str | None:
+    if not web_ui_enabled():
+        return None
+    return web_sessions.resolve(request.cookies.get(WEB_SESSION_COOKIE))
+
+
+def web_session_allowed(request: Request) -> bool:
+    """A signed-in browser may use the owner-scoped /api routes for its own calendars."""
+    owner = request.path_params.get("owner")
+    if owner is None:
+        return False
+    if request.method not in {"GET", "HEAD"} and request.headers.get(WEB_CSRF_HEADER) != "1":
+        return False
+    return web_session_user(request) == owner
+
+
+class WebLogin(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(..., min_length=1, max_length=200)
+    password: str = Field(..., min_length=1, max_length=1000)
+
+
+class WebCalendarCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    display_name: str = Field(..., min_length=1, max_length=200)
+    calendar: str | None = Field(None, description="Path segment; derived from display_name when omitted.")
+    color: str | None = None
+
+
+class WebCalendarUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    display_name: str | None = Field(None, min_length=1, max_length=200)
+    color: str | None = None
+
+
+WEB_SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; "
+        "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
+
+
+class WebStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope: dict[str, Any]) -> Any:
+        response = await super().get_response(path, scope)
+        response.headers.update(WEB_SECURITY_HEADERS)
+        # Revalidate every time so an upgrade is picked up on the next visit.
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+class WebRootRedirectMiddleware:
+    """Send a browser that opens the bare server address to the web calendar.
+    CalDAV clients do not ask for HTML, so they still reach Radicale."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if (
+            scope["type"] == "http"
+            and scope["method"] == "GET"
+            and scope["path"] == "/"
+            and "text/html" in (header_value(scope, "accept") or "")
+        ):
+            await send({
+                "type": "http.response.start",
+                "status": 302,
+                "headers": [(b"location", f"{WEB_PREFIX}/".encode()), (b"content-length", b"0")],
+            })
+            await send({"type": "http.response.body", "body": b""})
+            return
+        await self.app(scope, receive, send)
+
+
+def calendar_color(props: dict[str, Any]) -> str | None:
+    color = props.get("ICAL:calendar-color")
+    return str(color) if isinstance(color, str) and CALENDAR_COLOR_RE.fullmatch(color) else None
+
+
+def validate_calendar_color(color: str | None) -> str | None:
+    if color is None:
+        return None
+    if not CALENDAR_COLOR_RE.fullmatch(color):
+        raise invalid_field("color", "must look like #RRGGBB")
+    return color
+
+
+def update_calendar_props(owner: str, calendar_name: str, display_name: str | None, color: str | None) -> None:
+    path = collection_path(owner, calendar_name)
+    with storage_lock():
+        props = read_calendar_props(path)
+        props["tag"] = "VCALENDAR"
+        if display_name:
+            props["D:displayname"] = display_name
+        if color:
+            props["ICAL:calendar-color"] = color
+        atomic_write_text(path / ".Radicale.props", json.dumps(props, sort_keys=True))
+
+
+def calendar_slug(owner: str, display_name: str) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", display_name.lower()).strip("-")[:40].strip("-")
+    if not base:
+        base = "calendar"
+    candidate, counter = base, 2
+    while collection_path(owner, candidate).exists():
+        candidate, counter = f"{base}-{counter}", counter + 1
+    return candidate
+
+
+def web_calendars(owner: str, base_url: str) -> list[dict[str, Any]]:
+    result = []
+    for item in list_calendars():
+        if item["owner"] != owner:
+            continue
+        props = read_calendar_props(collection_path(owner, item["calendar"]))
+        result.append({
+            "calendar": item["calendar"],
+            "display_name": item["display_name"],
+            "color": calendar_color(props),
+            "event_count": len(iter_collection_files(owner, item["calendar"])),
+            "caldav_url": f"{base_url}{item['path']}",
+        })
+    return result
+
+
+def register_web_routes(app: FastAPI) -> None:
+    """Endpoints the browser UI needs beyond the owner-scoped /api routes."""
+
+    def secure_cookie(request: Request) -> bool:
+        return public_base_url_from_env().startswith("https://") or request.url.scheme == "https"
+
+    def set_session_cookie(request: Request, response: Response, token: str) -> None:
+        response.set_cookie(
+            WEB_SESSION_COOKIE,
+            token,
+            max_age=int(WEB_SESSION_MAX_AGE.total_seconds()),
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookie(request),
+            path="/",
+        )
+
+    def require_csrf_header(request: Request) -> None:
+        if request.headers.get(WEB_CSRF_HEADER) != "1":
+            raise ApiError(403, "missing_web_header", f"Browser requests must send {WEB_CSRF_HEADER}: 1")
+
+    def require_web_user(request: Request) -> str:
+        if request.method not in {"GET", "HEAD"}:
+            require_csrf_header(request)
+        username = web_session_user(request)
+        if username is None:
+            raise ApiError(401, "not_signed_in", "Sign in again", hint="POST /_web/api/login")
+        return username
+
+    @app.get(WEB_PREFIX, include_in_schema=False)
+    def web_root() -> RedirectResponse:
+        return RedirectResponse(f"{WEB_PREFIX}/", status_code=308)
+
+    @app.post(f"{WEB_PREFIX}/api/login", include_in_schema=False)
+    def web_login(request: Request, payload: WebLogin) -> JSONResponse:
+        require_csrf_header(request)
+        username = payload.username.strip()
+        wait = login_throttle.retry_after(username)
+        if wait:
+            raise ApiError(429, "too_many_attempts", f"Too many failed sign-ins. Try again in {wait} s.",
+                           details={"retry_after": wait}, headers={"Retry-After": str(wait)})
+        stored = read_password_hashes().get(username)
+        valid = password_matches(payload.password, stored or DUMMY_PASSWORD_HASH) and stored is not None
+        if not valid:
+            login_throttle.failed(username)
+            raise ApiError(401, "invalid_login", "Wrong user name or password")
+        login_throttle.succeeded(username)
+        token = web_sessions.create(username, stored)
+        response = JSONResponse({"username": username})
+        set_session_cookie(request, response, token)
+        return response
+
+    @app.post(f"{WEB_PREFIX}/api/logout", include_in_schema=False)
+    def web_logout(request: Request) -> JSONResponse:
+        require_csrf_header(request)
+        web_sessions.delete(request.cookies.get(WEB_SESSION_COOKIE))
+        response = JSONResponse({"signed_out": True})
+        response.delete_cookie(WEB_SESSION_COOKIE, path="/", secure=secure_cookie(request), httponly=True, samesite="lax")
+        return response
+
+    @app.get(f"{WEB_PREFIX}/api/me", include_in_schema=False)
+    def web_me(request: Request) -> JSONResponse:
+        token = request.cookies.get(WEB_SESSION_COOKIE)
+        username = web_sessions.resolve(token, touch=True)
+        if username is None:
+            raise ApiError(401, "not_signed_in", "Sign in again", hint="POST /_web/api/login")
+        base_url = public_base_url(request)
+        response = JSONResponse({
+            "username": username,
+            "calendars": web_calendars(username, base_url),
+            "default_timezone": default_timezone_name(),
+            "caldav_url": f"{base_url}/",
+        }, headers={"Cache-Control": "no-store"})
+        set_session_cookie(request, response, token)  # sliding renewal of the 400-day cookie
+        return response
+
+    @app.post(f"{WEB_PREFIX}/api/calendars", status_code=201, include_in_schema=False)
+    def web_create_calendar(request: Request, payload: WebCalendarCreate) -> dict[str, Any]:
+        owner = require_web_user(request)
+        color = validate_calendar_color(payload.color)
+        display_name = payload.display_name.strip()
+        if not display_name:
+            raise invalid_field("display_name", "must not be blank")
+        with storage_lock():
+            if payload.calendar:
+                calendar_name = validate_segment(payload.calendar, "calendar")
+                if collection_path(owner, calendar_name).exists():
+                    raise ApiError(409, "calendar_exists", "A calendar with this name already exists")
+            else:
+                calendar_name = calendar_slug(owner, display_name)
+            create_calendar(owner, calendar_name, display_name)
+            update_calendar_props(owner, calendar_name, None, color)
+        return {"calendar": calendar_name, "display_name": display_name, "color": color}
+
+    @app.patch(f"{WEB_PREFIX}/api/calendars/{{calendar_name}}", include_in_schema=False)
+    def web_update_calendar(request: Request, calendar_name: str, payload: WebCalendarUpdate) -> dict[str, Any]:
+        owner = require_web_user(request)
+        calendar_name = validate_segment(calendar_name, "calendar")
+        if not calendar_exists(owner, calendar_name):
+            raise ApiError(404, "calendar_not_found", "Calendar not found")
+        color = validate_calendar_color(payload.color)
+        display_name = payload.display_name.strip() if payload.display_name else None
+        update_calendar_props(owner, calendar_name, display_name, color)
+        props = read_calendar_props(collection_path(owner, calendar_name))
+        return {
+            "calendar": calendar_name,
+            "display_name": str(props.get("D:displayname") or calendar_name),
+            "color": calendar_color(props),
+        }
+
+
+def require_api_key(request: Request, x_api_key: str | None = Header(default=None)) -> None:
+    if x_api_key is None and web_session_allowed(request):
+        return
     expected = load_or_create_api_key()
     if not x_api_key or not secrets.compare_digest(x_api_key, expected):
         raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key")
@@ -4599,6 +4997,8 @@ def create_app() -> FastAPI:
             "details": {"fields": jsonable_encoder(exc.errors(), exclude={"input", "ctx", "url"})},
         }
         return JSONResponse({"detail": jsonable_encoder(exc.errors()), "error": error}, status_code=422)
+    if web_ui_enabled():
+        app.add_middleware(WebRootRedirectMiddleware)
     app.add_middleware(RequestBodyLimitMiddleware, limits=limits)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts())
 
@@ -5368,6 +5768,9 @@ def create_app() -> FastAPI:
             )
         return cleanup_attachments(cleaner.ttl_days)
 
+    if web_ui_enabled():
+        register_web_routes(app)
+
     @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"], include_in_schema=False)
     def api_unknown(path: str) -> None:
         # Without this, unknown /api paths would fall through to the CalDAV server.
@@ -5380,6 +5783,9 @@ def create_app() -> FastAPI:
 
     ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
     app.mount("/attachments", AttachmentStaticFiles(directory=ATTACHMENTS_DIR), name="attachments")
+
+    if web_ui_enabled():
+        app.mount(WEB_PREFIX, WebStaticFiles(directory=WEB_DIR, html=True), name="web")
 
     from radicale import application as radicale_application
 
