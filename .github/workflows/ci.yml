@@ -57,4 +57,5 @@ jobs:
           done
           curl -fsS http://127.0.0.1:5232/healthz
           curl -fsS http://127.0.0.1:5232/api/guide | head -n 3
+          curl -fsS http://127.0.0.1:5232/_web/ | grep -q "Pocket CalDAV"
           docker logs caldav

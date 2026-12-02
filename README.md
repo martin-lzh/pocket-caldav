@@ -7,12 +7,14 @@ It keeps deployment simple by combining:
 
 - Radicale for standards-compliant CalDAV serving.
 - FastAPI management endpoints under `/api/*`.
+- A web calendar at `/_web/` for using your calendars from any browser (built on [FullCalendar](https://fullcalendar.io)).
 - Filesystem-backed attachment storage with automatic cleanup.
 
 It is designed for Apple Calendar and for Android devices that include a native CalDAV account provider. Many stock Android builds do not include native CalDAV; Pocket CalDAV stays standards-compliant but cannot add missing OS sync-provider support on the phone.
 
-The project is intentionally compact: one Python server file, one Dockerfile,
-and persistent filesystem storage that is easy to back up.
+The project is intentionally compact: one Python server file, a static `web/`
+folder for the browser UI, one Dockerfile, and persistent filesystem storage
+that is easy to back up.
 
 ## Quick Start on Windows
 
@@ -81,6 +83,21 @@ If `CALDAV_USERS` is empty, create CalDAV users with the guided CLI. You can sti
 
 For a direct non-proxied local test, set `HOST_BIND=0.0.0.0` in `.env` and restart the container. Do not expose plain HTTP publicly with real CalDAV passwords.
 
+## Web Calendar
+
+Open your server address in a browser (for example `https://calendar.example.com`): browsers are sent to `/_web/`, a sign-in page. Sign in with a CalDAV user name and password from `python server.py cli` or `CALDAV_USERS`. You then see only that user's calendars and can:
+
+- View events by month, week, day, or as a list, including repeating events.
+- Create, edit, and delete events (title, time and time zone, all-day, repeat, reminder, location, link, notes). Drag an event to move it or drag its edge to change its length. For a repeating event you can delete a single occurrence or the whole series; edits apply to the whole series.
+- Add, download, and delete attachments.
+- Create, rename, recolor, and delete calendars, and copy a calendar's CalDAV address for other apps.
+
+The page follows the browser's language (Chinese or English) and light or dark mode, and works on phones.
+
+**Staying signed in.** After signing in, the browser keeps a session cookie (HttpOnly, renewed on every visit; browsers cap cookie lifetime at 400 days). You are only asked to sign in again when Pocket CalDAV no longer accepts the login: you sign out, the user's CalDAV password is changed, or the user is deleted. Restarting the server does not sign anyone out; sessions are stored in `data/web_sessions.sqlite3`, and deleting that file signs everyone out.
+
+**Security notes.** Serve it over HTTPS (set `PUBLIC_BASE_URL` to an `https://` address so the cookie is marked `Secure`). Repeated wrong passwords for a user name are slowed down (after 5 failures each attempt waits longer, up to 15 minutes). A browser session can only use the `/api/calendars/<own user>/...` routes; server-wide routes such as `/api/events`, `/api/export`, `/api/batch`, and other users' calendars still require `X-API-Key`. Requests that change data must carry the `X-Pocket-Web: 1` header, which other websites cannot add, so they cannot act with your cookie. Set `WEB_UI=false` to turn the web calendar off.
+
 ## Guided Server CLI
 
 Run this on the server:
@@ -120,6 +137,7 @@ Docker Compose reads these values from `.env`:
 | `MAX_ATTACHMENT_BYTES` | No | `26214400` | Maximum stored attachment size. |
 | `MAX_REQUEST_BYTES` | No | `31457280` | Default request body limit for other routes, including direct CalDAV traffic, `/api/batch`, and imports. |
 | `DEFAULT_TIMEZONE` | No | `UTC` | IANA zone used for floating times and all-day events in event listings and attachment cleanup, e.g. `Europe/Berlin`. |
+| `WEB_UI` | No | `true` | Set to `false` to turn off the web calendar at `/_web/`. |
 
 The Compose file sets these internal container values automatically; users normally should not add them to `.env`:
 
@@ -146,6 +164,7 @@ Without Docker, the script reads these environment variables directly:
 | `MAX_ATTACHMENT_BYTES` | No | `26214400` | Maximum stored attachment size. |
 | `MAX_REQUEST_BYTES` | No | `31457280` | Default request body limit for other routes, `/api/batch`, and imports. |
 | `DEFAULT_TIMEZONE` | No | `UTC` | IANA zone for floating times and all-day events. |
+| `WEB_UI` | No | `true` | `false` turns off the web calendar. |
 
 `CALDAV_USERS` accepts either comma-separated `user:password` pairs or JSON:
 
@@ -404,7 +423,7 @@ curl -X POST -H "$H" --data-binary @personal.ics "$B/api/calendars/main/personal
 
 ### Limits
 
-There is no server-side rate limiting, so no rate-limit headers are sent; put limits in the reverse proxy if you need them. Every list endpoint pages the same way (`limit`, an opaque cursor or token, `truncated`, and a `Link: rel="next"` header while more is available). Recurrence expansion is capped at 50,000 instances per request (422 beyond that).
+Apart from slowing down repeated failed web sign-ins, there is no server-side rate limiting, so no rate-limit headers are sent; put limits in the reverse proxy if you need them. Every list endpoint pages the same way (`limit`, an opaque cursor or token, `truncated`, and a `Link: rel="next"` header while more is available). Recurrence expansion is capped at 50,000 instances per request (422 beyond that).
 
 ### Validation
 
@@ -445,3 +464,5 @@ The tests start the app against a temporary data directory and never touch `data
 ## License
 
 Pocket CalDAV is released under the MIT License. See [LICENSE](LICENSE).
+
+The web calendar bundles [FullCalendar](https://fullcalendar.io) 6.1.22 (MIT License, see `web/vendor/fullcalendar-6.1.22/LICENSE.md`).
