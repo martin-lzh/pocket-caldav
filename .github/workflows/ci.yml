@@ -38,6 +38,11 @@ jobs:
           python -m pip install -r requirements-dev.txt pyflakes
       - name: Lint
         run: python -m pyflakes server.py tests
+      - name: Install Chromium for web calendar tests
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m pip install pytest-playwright
+          python -m playwright install --with-deps chromium
       - name: Test
         run: python -m pytest -q
 

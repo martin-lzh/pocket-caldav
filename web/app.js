@@ -165,7 +165,8 @@ function isValidZone(zone) {
 }
 
 function displayZone(zone) {
-  return zone && !UTC_ZONES.has(zone) && isValidZone(zone) ? zone : BROWSER_TZ;
+  if (UTC_ZONES.has(zone)) return 'UTC';
+  return isValidZone(zone) ? zone : BROWSER_TZ;
 }
 
 const zoneFormatters = new Map();
@@ -715,10 +716,6 @@ async function openEditDialog(fcEvent) {
     etag: event.etag,
     recurring: Boolean(event.rrule) || props.isRecurring,
     recurrenceId: props.recurrenceId,
-    occurrenceStart: fcEvent.start,
-    occurrenceAllDay: fcEvent.allDay,
-    zone,
-    floating: event.floating,
     title: event.summary || t('untitled'),
     original: null,
   };
@@ -858,17 +855,8 @@ $('#delete-event-button').addEventListener('click', async () => {
 $('#delete-occurrence-button').addEventListener('click', async () => {
   const edit = state.edit;
   if (!window.confirm(t('confirmDeleteOccurrence', edit.title))) return;
-  // EXDATE uses the occurrence's original start, as wall-clock time in the event's zone.
-  let exdate;
-  const rid = edit.recurrenceId;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(rid)) exdate = rid;
-  else if (edit.floating || !/(Z|[+-]\d{2}:\d{2})$/.test(rid)) exdate = rid.slice(0, 19);
-  else {
-    const p = partsInZone(new Date(rid), edit.zone);
-    exdate = `${p.date}T${p.time}:${rid.slice(17, 19) || '00'}`;
-  }
-  const payload = { add_exdates: [exdate] };
-  if (!edit.floating && exdate.length > 10) payload.timezone = edit.zone;
+  // The recurrence ID identifies the original instance even when it has been moved.
+  const payload = { add_exdates: [edit.recurrenceId] };
   try {
     await api('PATCH', eventPath(edit.calendar, edit.uid), { json: payload, headers: { 'If-Match': edit.etag } });
     eventDialog.close();
