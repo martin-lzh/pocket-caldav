@@ -20,6 +20,7 @@ RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt
 
 COPY server.py README.md LICENSE ./
+COPY web ./web
 
 RUN mkdir -p /data \
     && chown -R caldav:caldav /app /data

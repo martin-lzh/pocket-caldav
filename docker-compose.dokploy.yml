@@ -18,6 +18,7 @@ services:
       MAX_ATTACHMENT_BYTES: ${MAX_ATTACHMENT_BYTES:-26214400}
       MAX_REQUEST_BYTES: ${MAX_REQUEST_BYTES:-31457280}
       DEFAULT_TIMEZONE: ${DEFAULT_TIMEZONE:-UTC}
+      WEB_UI: ${WEB_UI:-true}
     expose:
       - "5232"
     volumes:
